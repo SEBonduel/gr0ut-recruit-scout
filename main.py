@@ -29,6 +29,9 @@ TOMATO_REGION = os.environ.get("TOMATO_REGION", "EU")
 WATCHLIST_FILE = os.environ.get("WATCHLIST_FILE", "watchlist.json")
 ROSTER_FILE = os.environ.get("ROSTER_FILE", "rosters.json")
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+# Mode test : pseudo exact d'un joueur dont on poste la fiche telle quelle
+# (sans filtres, sans toucher au snapshot des rosters).
+TEST_PLAYER = os.environ.get("TEST_PLAYER", "").strip()
 
 # --- Critères de recrutement ------------------------------------------------
 MIN_WN8 = int(os.environ.get("MIN_WN8", "1500"))
@@ -337,7 +340,7 @@ def clan_line(cand, info, now=None):
 
 # --- Discord -----------------------------------------------------------------
 
-def post_candidate(cand, info, former_tag):
+def post_candidate(cand, info, former_tag, test=False):
     name = info.get("nickname") or str(cand["account_id"])
     star = "⭐ " if cand["has_priority"] else ""
     profile = f"https://tomato.gg/stats/{name}-{cand['account_id']}/{TOMATO_REGION}"
@@ -345,7 +348,7 @@ def post_candidate(cand, info, former_tag):
     lbt = info.get("last_battle_time")
     seen = f"<t:{lbt}:R>" if lbt else "—"
     embed = {
-        "title": f"{star}🎯 Recrue potentielle : {name}",
+        "title": f"{'[TEST] ' if test else ''}{star}🎯 Recrue potentielle : {name}",
         "url": profile,
         "description": (
             f"**WN8 global : {cand['wn8']}** · Cote perso : {info.get('global_rating', '?')}\n"
@@ -366,9 +369,36 @@ def post_candidate(cand, info, former_tag):
 
 # --- Entrée ------------------------------------------------------------------
 
+def run_test(nickname):
+    """Poste la fiche d'un joueur donné, marquée [TEST], sans appliquer les filtres."""
+    found = api_get("wot/account/list", search=nickname, type="exact")
+    if not found:
+        sys.exit(f"Joueur introuvable : {nickname}")
+    aid = found[0]["account_id"]
+    info = account_infos([aid])[aid]
+    data = api_get(
+        "wot/tanks/stats", account_id=aid,
+        fields=("tank_id,all.battles,all.damage_dealt,all.frags,all.spotted,"
+                "all.dropped_capture_points,all.wins"),
+    )
+    tanks = (data or {}).get(str(aid)) or []
+    owned = {t["tank_id"] for t in tanks
+             if (t.get("all") or {}).get("battles", 0) > 0}
+    cand = {"account_id": aid, "wn8": compute_wn8(tanks, load_wn8_expected()),
+            "tanks": [REQUIRED_TANKS[t] for t in REQUIRED_TANKS if t in owned],
+            "has_priority": PRIORITY_TANK in owned}
+    cand.update(fetch_recent(info.get("nickname") or aid, aid,
+                             info.get("last_battle_time")))
+    post_candidate(cand, info, "TEST", test=True)
+    print(f"Fiche de test postée pour {nickname}.")
+
+
 def main():
     if not APP_ID:
         sys.exit("WG_APP_ID manquant.")
+    if TEST_PLAYER:
+        run_test(TEST_PLAYER)
+        return
 
     watch = load_watchlist()
     tag_by_id = {str(c["clan_id"]): c["tag"] for c in watch}

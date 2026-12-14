@@ -3,7 +3,12 @@ name: Scout de recrutement
 on:
   schedule:
     - cron: "0 7 * * *"   # tous les jours 07h UTC (09h Paris) : détecte les départs de la veille
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      test_player:
+        description: "Mode test : pseudo exact d'un joueur dont poster la fiche (vide = run normal)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -25,6 +30,7 @@ jobs:
         env:
           WG_APP_ID: ${{ secrets.WG_APP_ID }}
           RECRUIT_WEBHOOK_URL: ${{ secrets.RECRUIT_WEBHOOK_URL }}
+          TEST_PLAYER: ${{ inputs.test_player }}
         run: python main.py
       - name: Persist roster snapshot
         run: |
