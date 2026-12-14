@@ -52,6 +52,12 @@ CLAN_DEFAULT = "GR0UF"  # sous 1000 de WN8, ou joueur peu actif
 WOTLIFE_URL = os.environ.get(
     "WOTLIFE_URL", "https://en.wot-life.com/eu/player/{name}-{account_id}/")
 RECENT_DAYS = 30  # fenêtre fournie par wot-life (24 h / 7 j / 30 j)
+# Écart constaté entre le WN8 30 j de wot-life et celui de tomato.gg (fenêtres
+# de mesure différentes), rappelé en italique sous le clan suggéré.
+RECENT_MARGIN_PCT = 5
+RECENT_NOTE = (f"*WN8 {RECENT_DAYS} j lu sur wot-life : le WN8 récent de tomato.gg "
+               f"n'est pas récupérable par le bot, écart possible d'environ "
+               f"{RECENT_MARGIN_PCT} %.*")
 # "Pas très actif" = moins de MIN_RECENT_BATTLES batailles sur RECENT_DAYS jours.
 MIN_RECENT_BATTLES = int(os.environ.get("MIN_RECENT_BATTLES", "100"))
 # Secours si wot-life est indisponible : dernière bataille plus ancienne que ça.
@@ -316,6 +322,7 @@ def clan_line(cand, info, now=None):
     """
     battles = cand.get("recent_battles")
     recent = cand.get("recent_wn8")
+    note = f"\n{RECENT_NOTE}" if recent is not None else ""
     if battles is not None:
         inactive = battles < MIN_RECENT_BATTLES
         if inactive:
@@ -335,7 +342,7 @@ def clan_line(cand, info, now=None):
     tag = suggest_clan(wn8, inactive)
     if tag is None:
         return "Clan suggéré : indéterminé (WN8 indisponible)"
-    return f"Clan suggéré : **{tag}** ({why})"
+    return f"Clan suggéré : **{tag}** ({why}){note}"
 
 
 # --- Discord -----------------------------------------------------------------
