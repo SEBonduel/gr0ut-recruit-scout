@@ -54,9 +54,17 @@ MIN_RECENT_BATTLES = int(os.environ.get("MIN_RECENT_BATTLES", "100"))
 # Secours si wot-life est indisponible : dernière bataille plus ancienne que ça.
 INACTIVE_DAYS = int(os.environ.get("INACTIVE_DAYS", "30"))
 
-WN8_EXP_URL = "https://static.modxvm.com/wn8-data-exp/json/wn8exp.json"
-# Copie locale (même format), utilisée si XVM est indisponible.
+# Valeurs attendues WN8 : table de tomato.gg (recalculée en continu), publiée
+# seulement dans la page /wnx (données sérialisées dans le HTML). La table XVM
+# n'est plus mise à jour depuis 2024 : les chars sortis depuis étaient ignorés
+# et le WN8 global ne collait pas à celui affiché par tomato.gg.
+WN8_EXP_URL = "https://tomato.gg/wnx/"
+# Copie locale (format XVM), utilisée si tomato.gg est indisponible.
 WN8_EXP_FILE = os.environ.get("WN8_EXP_FILE", "wn8exp.json")
+MIN_TABLE_SIZE = 800  # garde-fou : une table plus petite = extraction ratée
+WN8_KEYS = ("expDamage", "expFrag", "expSpot", "expDef", "expWinRate")
+_TOMATO_TANK = re.compile(r"\{tank_id:(\d+),[^{}]*\}")
+_TOMATO_NUM = re.compile(r"(\w+):(-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)(?=[,}])")
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "gr0ut-recruit-scout/1.0"})
@@ -86,17 +94,30 @@ def api_get(path, _retries=3, **params):
 
 # --- WN8 ---------------------------------------------------------------------
 
+def parse_tomato_wn8(html):
+    """Extrait la table WN8 de la page tomato.gg/wnx : [{IDNum, expDamage, ...}]."""
+    rows = {}
+    for m in _TOMATO_TANK.finditer(html):
+        vals = {k: float(v) for k, v in _TOMATO_NUM.findall(m.group(0))}
+        if all(vals.get(k, 0) > 0 for k in WN8_KEYS):
+            rows[int(m.group(1))] = {"IDNum": int(m.group(1)),
+                                     **{k: vals[k] for k in WN8_KEYS}}
+    return list(rows.values())
+
+
 def load_wn8_expected():
     """{tank_id: {expDamage, expDef, expFrag, expSpot, expWinRate}}.
 
-    Depuis XVM ; si XVM est indisponible, depuis la copie locale WN8_EXP_FILE.
+    Depuis tomato.gg ; si indisponible ou illisible, depuis la copie locale.
     """
     try:
         r = SESSION.get(WN8_EXP_URL, timeout=30)
         r.raise_for_status()
-        rows = r.json()["data"]
-    except (requests.RequestException, ValueError, KeyError) as exc:
-        print(f"  warn: table WN8 XVM indispo ({exc}) ; copie locale {WN8_EXP_FILE}.")
+        rows = parse_tomato_wn8(r.text)
+        if len(rows) < MIN_TABLE_SIZE:
+            raise ValueError(f"{len(rows)} chars extraits")
+    except (requests.RequestException, ValueError) as exc:
+        print(f"  warn: table WN8 tomato.gg indispo ({exc}) ; copie locale {WN8_EXP_FILE}.")
         with open(WN8_EXP_FILE, encoding="utf-8") as fh:
             rows = json.load(fh)["data"]
     return {row["IDNum"]: row for row in rows}
