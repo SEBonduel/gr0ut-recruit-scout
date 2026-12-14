@@ -12,6 +12,7 @@ La détection démarre au 2e run (il faut deux snapshots pour comparer).
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -38,6 +39,21 @@ REQUIRED_TANKS = {
     7281: "Dravec", 5265: "CS-63", 16897: "Obj. 140", 14609: "Leopard 1",
     58641: "VK 72.01 (K)", 9489: "E 100",
 }
+# --- Clan suggéré -------------------------------------------------------------
+# Échelle de la famille, du plus débutant au plus fort : GR0UF < GR0VT < GR0WT < GR0UT.
+# Bornes basses incluses : 1600 pile -> GR0WT, 2000 pile -> GR0UT.
+CLAN_TIERS = [(2000, "GR0UT"), (1600, "GR0WT"), (1000, "GR0VT")]
+CLAN_DEFAULT = "GR0UF"  # sous 1000 de WN8, ou joueur peu actif
+# WN8 récent = WN8 des 30 derniers jours, lu sur la page publique wot-life.com
+# (tomato.gg n'ouvre pas son API joueur aux clients externes : 403).
+WOTLIFE_URL = os.environ.get(
+    "WOTLIFE_URL", "https://en.wot-life.com/eu/player/{name}-{account_id}/")
+RECENT_DAYS = 30  # fenêtre fournie par wot-life (24 h / 7 j / 30 j)
+# "Pas très actif" = moins de MIN_RECENT_BATTLES batailles sur RECENT_DAYS jours.
+MIN_RECENT_BATTLES = int(os.environ.get("MIN_RECENT_BATTLES", "100"))
+# Secours si wot-life est indisponible : dernière bataille plus ancienne que ça.
+INACTIVE_DAYS = int(os.environ.get("INACTIVE_DAYS", "30"))
+
 WN8_EXP_URL = "https://static.modxvm.com/wn8-data-exp/json/wn8exp.json"
 # Copie locale (même format), utilisée si XVM est indisponible.
 WN8_EXP_FILE = os.environ.get("WN8_EXP_FILE", "wn8exp.json")
@@ -191,6 +207,113 @@ def evaluate(account_id, exp):
     return {"wn8": wn8, "tanks": matched, "has_priority": PRIORITY_TANK in owned}
 
 
+# --- Clan suggéré -------------------------------------------------------------
+
+def is_inactive(last_battle_time, now=None):
+    """True si la dernière bataille date de plus de INACTIVE_DAYS jours.
+
+    Date inconnue -> on ne présume pas l'inactivité.
+    """
+    if not last_battle_time:
+        return False
+    now = time.time() if now is None else now
+    return now - last_battle_time > INACTIVE_DAYS * 86400
+
+
+def suggest_clan(wn8, inactive=False):
+    """Tag du clan suggéré, ou None si le WN8 est inconnu.
+
+    Peu actif -> GR0UF quel que soit le WN8 ; sinon tranche de WN8.
+    """
+    if inactive:
+        return CLAN_DEFAULT
+    if wn8 is None:
+        return None
+    for floor, tag in CLAN_TIERS:
+        if wn8 >= floor:
+            return tag
+    return CLAN_DEFAULT
+
+
+_WOTLIFE_TABLE = re.compile(r'<table class="stats-table table-md">(.*?)</table>', re.S)
+_WOTLIFE_ROW = re.compile(r"<tr><th>([^<]+)</th>(.*?)</tr>", re.S)
+_WOTLIFE_CELL = re.compile(r"<td[^>]*>([^<]*)</td>")
+
+
+def _fr_number(text):
+    """'2.926,36' -> 2926.36"""
+    return float(text.strip().replace(".", "").replace(",", "."))
+
+
+def parse_wotlife(html):
+    """(batailles, WN8) des 30 derniers jours depuis une page joueur wot-life.
+
+    Tableau "Overall Stats" : colonnes Total / 24 h / 7 j / 30 j. None si illisible.
+    """
+    m = _WOTLIFE_TABLE.search(html)
+    if not m:
+        return None
+    rows = {th.strip(): _WOTLIFE_CELL.findall(tds)
+            for th, tds in _WOTLIFE_ROW.findall(m.group(1))}
+    try:
+        return (int(_fr_number(rows["Battles"][3])), round(_fr_number(rows["WN8"][3])))
+    except (KeyError, IndexError, ValueError):
+        return None
+
+
+def fetch_recent(name, account_id, last_battle_time=None):
+    """{"recent_battles", "recent_wn8"} sur 30 jours, ou {} si indisponible.
+
+    Ne lève jamais : la fiche doit partir même si wot-life est en panne.
+    """
+    try:
+        r = SESSION.get(WOTLIFE_URL.format(name=name, account_id=account_id), timeout=30)
+        r.raise_for_status()
+        parsed = parse_wotlife(r.text)
+    except requests.RequestException as exc:
+        print(f"  warn: wot-life indispo pour {name} ({exc}).")
+        return {}
+    if not parsed:
+        print(f"  warn: page wot-life illisible pour {name}.")
+        return {}
+    battles, wn8 = parsed
+    # 0 bataille alors que WG voit une bataille récente = joueur pas (encore)
+    # suivi par wot-life : donnée inutilisable.
+    if battles == 0 and last_battle_time and not is_inactive(last_battle_time):
+        return {}
+    return {"recent_battles": battles, "recent_wn8": wn8 if battles else None}
+
+
+def clan_line(cand, info, now=None):
+    """Ligne "Clan suggéré" de la fiche.
+
+    Base : WN8 et batailles des 30 derniers jours (wot-life) ; si indisponibles,
+    WN8 global et date de dernière bataille, en le disant dans la fiche.
+    """
+    battles = cand.get("recent_battles")
+    recent = cand.get("recent_wn8")
+    if battles is not None:
+        inactive = battles < MIN_RECENT_BATTLES
+        if inactive:
+            why = f"peu actif : {battles} batailles sur {RECENT_DAYS} j"
+            if recent is not None:
+                why += f", WN8 {RECENT_DAYS} j {recent}"
+        else:
+            why = f"WN8 {RECENT_DAYS} j : {recent} sur {battles} batailles"
+        wn8 = recent
+    else:
+        inactive = is_inactive(info.get("last_battle_time"), now)
+        wn8 = cand.get("wn8")
+        if inactive:
+            why = f"peu actif, pas de bataille depuis plus de {INACTIVE_DAYS} j"
+        else:
+            why = "d'après le WN8 global, WN8 récent indisponible"
+    tag = suggest_clan(wn8, inactive)
+    if tag is None:
+        return "Clan suggéré : indéterminé (WN8 indisponible)"
+    return f"Clan suggéré : **{tag}** ({why})"
+
+
 # --- Discord -----------------------------------------------------------------
 
 def post_candidate(cand, info, former_tag):
@@ -207,6 +330,7 @@ def post_candidate(cand, info, former_tag):
             f"**WN8 global : {cand['wn8']}** · Cote perso : {info.get('global_rating', '?')}\n"
             f"A quitté **{former_tag}** · dernière bataille {seen}\n"
             f"Chars meta ({len(cand['tanks'])}) : {tanks}"
+            f"\n{clan_line(cand, info)}"
             + ("\n\n⭐ **Possède l'IS-7 (priorité)**" if cand["has_priority"] else "")
         ),
         "color": 0x1ABC9C if cand["has_priority"] else 0x95A5A6,
@@ -268,6 +392,8 @@ def main():
         if not cand:
             continue
         cand["account_id"] = aid
+        cand.update(fetch_recent(info.get("nickname") or aid, aid,
+                                 info.get("last_battle_time")))
         post_candidate(cand, info, tag_by_id.get(leavers[aid], "?"))
         posted += 1
     print(f"{posted} fiche(s) candidat postée(s).")
